@@ -1,96 +1,53 @@
-pipeline {
+// GitHub push -> webhook -> Jenkins -> SSH/rsync -> Apache servers (/var/www/html).
+// Uses the SSH Agent plugin + the 'webservers-ssh-key' credential. Put at repo ROOT.
 
+pipeline {
     agent any
 
+    options {
+        timestamps()
+        disableConcurrentBuilds()
+    }
+
     environment {
-
-        ACI_URL = 'http://hans-nginx-staging-20260722.eastus.azurecontainer.io/'
-
-        STORAGE_ACCOUNT = credentials('azure-storage-account-name')
-        STORAGE_KEY = credentials('azure-storage-key')
-
-        FILE_SHARE = 'webcontent'
+        // ---- EDIT THESE ----
+        SERVERS = 'ubuntu@10.0.128.230 ubuntu@10.0.158.238'  // your two web servers
+        DOCROOT = '/var/www/html'                             // Apache default doc root
+        APP_SRC = './'                                        // repo root; 'dist/' if you build
+        // --------------------
     }
 
     stages {
 
         stage('Checkout') {
+            steps { checkout scm }
+        }
 
+        stage('Build & Test') {
             steps {
-                checkout scm
+                // Put real build/test commands here if any, e.g. sh 'npm ci && npm run build'
+                sh 'echo "No build step — deploying repo as-is."'
             }
         }
 
-        stage('Deploy to Staging') {
-
+        stage('Deploy') {
             steps {
-
-                sh '''
-                az storage file upload \
-                  --account-name $STORAGE_ACCOUNT \
-                  --account-key $STORAGE_KEY \
-                  --share-name $FILE_SHARE \
-                  --source index.html \
-                  --path index.html \
-                  --overwrite
-                '''
-            }
-        }
-
-        stage('Test Staging') {
-
-            steps {
-
-                sh '''
-                sleep 10
-
-                curl -f $ACI_URL > output.html
-
-                grep "Azure File Share Content" output.html
-                '''
-            }
-        }
-
-        stage('Deploy Production') {
-
-            steps {
-
-                sshagent(['aws-prod-key']) {
-
+                sshagent(credentials: ['webservers-ssh-key']) {
                     sh '''
-
-                    scp -o StrictHostKeyChecking=no \
-                    index.html \
-                    ubuntu@10.0.128.230:/tmp/index.html
-
-                    ssh -o StrictHostKeyChecking=no \
-                    ubuntu@10.0.128.230 \
-                    "sudo cp /tmp/index.html /var/www/html/index.html"
-
-                    scp -o StrictHostKeyChecking=no \
-                    index.html \
-                    ubuntu@10.0.158.238:/tmp/index.html
-
-                    ssh -o StrictHostKeyChecking=no \
-                    ubuntu@10.0.158.238 \
-                    "sudo cp /tmp/index.html /var/www/html/index.html"
-
+                        set -eu
+                        SSH_OPTS="-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null"
+                        for HOST in ${SERVERS}; do
+                            echo "=== Deploying to ${HOST}:${DOCROOT} ==="
+                            # --rsync-path="sudo rsync" lets rsync write to /var/www/html on the server.
+                            rsync -az --delete -e "ssh ${SSH_OPTS}" --rsync-path="sudo rsync" \
+                                --exclude '.git' --exclude 'Jenkinsfile' \
+                                "${APP_SRC}" "${HOST}:${DOCROOT}/"
+                            ssh ${SSH_OPTS} "${HOST}" "sudo systemctl reload apache2"
+                            echo "=== ${HOST} updated ==="
+                        done
                     '''
                 }
             }
-        }
-    }
-
-    post {
-
-        success {
-
-            echo 'Pipeline completed successfully.'
-        }
-
-        failure {
-
-            echo 'Staging test failed. Production deployment blocked.'
         }
     }
 }
